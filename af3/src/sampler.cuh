@@ -964,6 +964,100 @@ inline const float* inpaintMotif(const float* d, const DiffusionOptions& opt, si
   CK(cudaStreamSynchronize(STREAM));
   return g;
 }
+// Deterministic-ODE tokDelta cache schedule planner (Lane B1, --approx=2).
+struct TokCachePlan {
+  bool active = false;
+  int mode = 0;         // 1=stride-2, 2=stride-2+AB2, 3=stride-3
+  int odeStart = 0;     // 0-indexed first full-save step of ODE caching region
+  int odeEnd = 0;       // 0-indexed exclusive end of ODE caching region (<= steps - 1)
+  int odeBodySteps = 0; // 4 for mode 1/2, 3 for mode 3
+  float alpha = 0.5f;   // AB2 extrapolation weight for mode 2
+  TokCacheAction actionFor(int s) const {
+    if (!active) return TokCacheAction::None;
+    if (mode == 2 && s == odeStart - 2) return TokCacheAction::FullSave1;
+    if (s < odeStart || s >= odeEnd) return TokCacheAction::None;
+    const int d = s - odeStart;
+    if (mode == 1) return (d & 1) == 0 ? TokCacheAction::FullSave0 : TokCacheAction::Reuse0;
+    if (mode == 2) {
+      const int r = d & 3;
+      if (r == 0) return TokCacheAction::FullSave0;
+      if (r == 1) return TokCacheAction::Extrap01;
+      if (r == 2) return TokCacheAction::FullSave1;
+      return TokCacheAction::Extrap10;
+    }
+    return (d % 3) == 0 ? TokCacheAction::FullSave0 : TokCacheAction::Reuse0;
+  }
+};
+inline TokCachePlan planTokCacheSchedule(int steps, const std::vector<double>& levels, double gamma0,
+                                         double gammaMin, const DiffusionOptions& opt,
+                                         const DiffusionFold* dfOpt) {
+  TokCachePlan p{};
+  const int mode = tokCacheMode();
+  if (mode <= 0 || !dfOpt || steps < 50 || opt.multistep || sh::DLO >= 0) return p;
+  const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out");
+  if (needTap) return p;
+  // Find first 0-indexed step where ALL remaining steps are strictly in the deterministic low-noise ODE tail.
+  int firstOde = steps;
+  for (int s = steps - 1; s >= 0; --s) {
+    const double level = levels[s + 1];
+    const bool churn = (level > gammaMin && gamma0 != 0.0);
+    if (level <= gammaMin && !churn) firstOde = s;
+    else break;
+  }
+  if (firstOde >= steps) return p;
+  const int minSafe = std::max(4, firstOde + (mode == 2 ? 2 : 1));
+  const int userStart = tokCacheStartEnv();
+  const int odeStart = userStart > 0 ? std::max(userStart, minSafe) : std::max(minSafe, firstOde + 2);
+  const int odeBody = (mode == 3) ? 3 : 4;
+  if (odeStart >= steps - 1) return p;
+  const int odeSpan = steps - 1 - odeStart;   // final step (steps - 1) ALWAYS runs full
+  const int odeSteps = (odeSpan / odeBody) * odeBody;
+  if (odeSteps < odeBody) return p;
+  p.active = true;
+  p.mode = mode;
+  p.odeStart = odeStart;
+  p.odeEnd = odeStart + odeSteps;
+  p.odeBodySteps = odeBody;
+  p.alpha = tokCacheAlpha();
+  return p;
+}
+inline bool allocateTokCacheIfRoom(TokCachePlan& plan, const DiffusionFold* dfOpt, int ns) {
+  if (!plan.active || !dfOpt) return false;
+  const size_t perToken = (size_t)M.meta("diffusion.perTokenChannels");
+  const size_t elems = (size_t)dfOpt->n * (size_t)ns * perToken;
+  const bool needTwo = (plan.mode == 2);
+  const size_t bytes = elems * sizeof(float) * (needTwo ? 3u : 2u);
+  const bool ok = needTwo
+      ? roomFor(bytes, { "tc.in", "tc.d0", "tc.d1" })
+      : roomFor(bytes, { "tc.in", "tc.d0" });
+  if (!ok) { plan.active = false; return false; }
+  ensureTokCacheBuffers(elems, needTwo);
+  return true;
+}
+// Non-throwing RAII cleanup for local/temporary CUDA graph execs (synchronizes only on exception unwind).
+struct GraphExecListGuard {
+  std::vector<cudaGraphExec_t*> execs;
+  DiffusionFold* df = nullptr;
+  ~GraphExecListGuard() noexcept {
+    if (std::uncaught_exceptions() > 0) {
+      cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+      if (cudaStreamIsCapturing(STREAM, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+        cudaGraph_t aborted = nullptr;
+        if (cudaStreamEndCapture(STREAM, &aborted) == cudaSuccess && aborted) (void)cudaGraphDestroy(aborted);
+      }
+      (void)cudaStreamSynchronize(STREAM);
+      (void)cudaGetLastError();
+    }
+    for (cudaGraphExec_t* g : execs) {
+      if (g && *g) { (void)cudaGraphExecDestroy(*g); *g = nullptr; }
+    }
+    if (df) df->destroyTcGraphs();
+  }
+  GraphExecListGuard() = default;
+  GraphExecListGuard(const GraphExecListGuard&) = delete;
+  GraphExecListGuard& operator=(const GraphExecListGuard&) = delete;
+};
+
 // Returns every sample's positions, sample-major [ns][atoms][3].
 inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
                                  const std::function<const float*(const float*, float, const float*)>& denoiseFn,
@@ -1078,6 +1172,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  // Plan deterministic-ODE tokDelta caching (after tail != 0 finalized levels/steps and gamma0 was adjusted).
+  TokCachePlan tcPlan = planTokCacheSchedule(steps, levels, gamma0, gammaMin, opt, dfOpt);
 #if CUDART_VERSION >= 12040
   if (loopPath) {
     std::vector<StepScalar> stepTab(steps);
@@ -1094,6 +1190,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
       std::vector<float> l; l.swap(dfOpt->preWanted); precomputeNow(*dfOpt, l);
     }
+    // Check memory headroom and pre-allocate tc.* buffers AFTER step 1 denoiser scratch & precomputeNow.
+    if (tcPlan.active) allocateTokCacheIfRoom(tcPlan, dfOpt, ns);
     const size_t fn = (size_t)dfOpt->n;
     const size_t nSingle = fn * (size_t)M.meta("diffusion.conditioning.seqChannels");
     const size_t nSnProj = fn * (size_t)M.meta("diffusion.perTokenChannels");
@@ -1119,8 +1217,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // run first through a one-step loop that is launched before the long body is captured, so the capture of the long
       // body (~2.3 ms of host time at 4 steps) hides behind them as the one-step capture hides behind step 1.
       if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
-      const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
-      auto buildLoop = [&](int stopAt, int bodySteps) -> cudaGraphExec_t {
+      dfOpt->destroyTcGraphs();
+      auto buildLoop = [&](int stopAt, int bodySteps, const TokCacheAction* actions = nullptr,
+                           int preFillLevels = 0, int preFillStride = 1) -> cudaGraphExec_t {
       cudaGraph_t outer = nullptr;
       CK(cudaGraphCreate(&outer, 0));
       cudaGraphConditionalHandle condH{};
@@ -1159,11 +1258,25 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
       pdlClearPack();
       CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+      int fullSlotIdx = 0;
       for (int bodyStep = 0; bodyStep < bodySteps; ++bodyStep) {
       static const bool bridgeOn = true;
       const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
-      const int preSlot = (dfOpt->preG && dfOpt->preWin) ? bodyStep : -1;
-      if (preSlot == 0) preGFill(*dfOpt, dLoopState, 0, bodySteps);     // (the body's levels, before its first step)
+      const TokCacheAction stepAct = actions ? actions[bodyStep] : TokCacheAction::None;
+      const bool stepSkip = tokCacheIsSkip(stepAct);
+      int preSlot = -1;
+      if (dfOpt->preG && dfOpt->preWin) {
+        if (!actions) {
+          preSlot = bodyStep;
+          if (bodyStep == 0) preGFill(*dfOpt, dLoopState, 0, bodySteps);     // (the body's levels, before its first step)
+        } else if (preFillLevels > 0) {
+          if (bodyStep == 0) preGFill(*dfOpt, dLoopState, 0, preFillLevels, false, preFillStride);
+          preSlot = stepSkip ? 0 : fullSlotIdx++;
+        } else {
+          if (!stepSkip) preGFill(*dfOpt, dLoopState, 0, 1);
+          preSlot = 0;
+        }
+      }
       if (diffBndOn) {
         pdlLaunch(augmentAndPreCopyStepK, dim3(augBlocks + preBlocks), dim3(256), 0,
             (const float*)dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
@@ -1181,7 +1294,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       DEC_FUSE_LN = DecFuseLnInfo{};
       if (fuseStep) { DN_SCALED_GIVEN = dnScaled; DEC_RAW_UPD = true; DEC_FUSE_LN.request = diffBndOn; }
-      const float* dOut = denoiseCore(*dfOpt, dNoisy, tHats[1]);
+      const float* dOut = nullptr;
+      {
+        TokCacheScope tcScope(stepAct, tcPlan.alpha);
+        dOut = denoiseCore(*dfOpt, dNoisy, tHats[1]);
+      }
       DN_SCALED_GIVEN = nullptr; DEC_RAW_UPD = false;
       const DecFuseLnInfo fuseLn = DEC_FUSE_LN;
       DEC_FUSE_LN = DecFuseLnInfo{};
@@ -1212,28 +1329,75 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       CK(cudaGraphDestroy(outer));
       return exec;
       };
-      // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
-      // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
-      cudaGraphExec_t headExec = nullptr;
-      if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
-      dfOpt->graph = buildLoop(steps, unroll);
+      if (!tcPlan.active) {
+        // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
+        // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
+        const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
+        cudaGraphExec_t headExec = nullptr;
+        GraphExecListGuard guard; guard.execs = { &headExec };
+        if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
+        dfOpt->graph = buildLoop(steps, unroll);
+        dfOpt->graphInput = nullptr;
+        CK(cudaGraphLaunch(dfOpt->graph, STREAM));
+        return download(dX, all3);
+      }
+      // 4-phase zero-host-sync ODE caching pipeline: headExec -> fullExec -> odeExec -> tailExec.
+      const int phase1Steps = tcPlan.odeStart - 1;
+      const int fullUnroll = (unrollAsked <= phase1Steps / 4) ? unrollAsked : 1;
+      const int headSteps = fullUnroll > 1 ? (phase1Steps % fullUnroll + 2 * fullUnroll) : 0;
+      cudaGraphExec_t headExec = nullptr, odeExec = nullptr, tailExec = nullptr;
+      GraphExecListGuard guard; guard.execs = { &headExec, &odeExec, &tailExec };
+      if (headSteps > 0) {
+        headExec = buildLoop(1 + headSteps, 1);
+        CK(cudaGraphLaunch(headExec, STREAM));
+      }
+      if (tcPlan.mode == 2) {
+        TokCacheAction fullActs[4] = { TokCacheAction::None, TokCacheAction::None, TokCacheAction::None, TokCacheAction::None };
+        fullActs[fullUnroll >= 4 ? 2 : 0] = TokCacheAction::FullSave1;
+        dfOpt->graph = buildLoop(tcPlan.odeStart, fullUnroll, fullActs, fullUnroll, 1);
+      } else {
+        dfOpt->graph = buildLoop(tcPlan.odeStart, fullUnroll);
+      }
       dfOpt->graphInput = nullptr;
       CK(cudaGraphLaunch(dfOpt->graph, STREAM));
-      std::vector<float> positions = download(dX, all3);
-      // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
-      if (headExec) CK(cudaGraphExecDestroy(headExec));
-      return positions;
+      // Capture odeExec & tailExec while GPU executes Phase 1 (0 exposed host capture latency).
+      TokCacheAction odeActs[4] = { TokCacheAction::FullSave0, TokCacheAction::Reuse0, TokCacheAction::FullSave0, TokCacheAction::Reuse0 };
+      int odePreLevels = 0, odePreStride = 1;
+      if (tcPlan.mode == 1) {
+        odePreLevels = (dfOpt->preWin >= 2) ? 2 : 0;
+        odePreStride = 2;
+      } else if (tcPlan.mode == 2) {
+        odeActs[1] = TokCacheAction::Extrap01;
+        odeActs[2] = TokCacheAction::FullSave1;
+        odeActs[3] = TokCacheAction::Extrap10;
+        odePreLevels = (dfOpt->preWin >= 2) ? 2 : 0;
+        odePreStride = 2;
+      } else {
+        odeActs[1] = TokCacheAction::Reuse0;
+        odeActs[2] = TokCacheAction::Reuse0;
+        odePreLevels = 1;
+        odePreStride = 1;
+      }
+      odeExec = buildLoop(tcPlan.odeEnd, tcPlan.odeBodySteps, odeActs, odePreLevels, odePreStride);
+      tailExec = buildLoop(steps, 1);
+      CK(cudaGraphLaunch(odeExec, STREAM));
+      CK(cudaGraphLaunch(tailExec, STREAM));
+      return download(dX, all3);
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
+    GraphExecListGuard fallbackGuard; fallbackGuard.df = dfOpt;
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
     for (int step = 2; step <= steps; ++step) {
       centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
+      TokCacheScope tcScope(tcPlan.actionFor(step - 1), tcPlan.alpha);
       const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
     }
     return download(dX, all3);
   }
 #endif
+  GraphExecListGuard path2Guard; path2Guard.df = dfOpt;
+  bool tcAllocated = false;
   const float* pendingD = nullptr; float pendingCoef = 0.f;     // (the step before's Euler update, not yet applied)
   for (int step = 1; step <= steps; ++step) {
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
@@ -1243,7 +1407,13 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
                                                    dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
     pendingD = nullptr;
-    const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
+    const float* d = nullptr;
+    {
+      TokCacheScope tcScope(tcAllocated ? tcPlan.actionFor(step - 1) : TokCacheAction::None, tcPlan.alpha);
+      d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
+    }
+    // Defer Path 2 roomFor + pre-allocation until step 2 completes (both step-1 denoiser scratch and step-2 precomputeNow are resident).
+    if (step == 2 && tcPlan.active) tcAllocated = allocateTokCacheIfRoom(tcPlan, dfOpt, ns);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);

@@ -5877,13 +5877,203 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   }
 }
 
+// Deterministic-ODE token-transformer residual cache (--approx, opt-in default off until scored).
+// Env toggles:
+//   LF_DIFF_TOKCACHE       : 0=off (default), 1=stride-2 reuse, 2=stride-2 + AB2 extrap (recommended), 3=stride-3 reuse
+//   LF_DIFF_TOKCACHE_START : 0-indexed ODE cache start step (<=0: auto = first gamma==0 step + 2)
+//   LF_DIFF_TOKCACHE_ALPHA : AB2 linear extrapolation weight in [0, 1] (default 0.5)
+enum class TokCacheAction : int {
+  None = 0,
+  FullSave0 = 1,
+  FullSave1 = 2,
+  Reuse0 = 3,
+  Reuse1 = 4,
+  Extrap01 = 5,
+  Extrap10 = 6,
+};
+inline bool tokCacheIsSave(TokCacheAction a) {
+  return a == TokCacheAction::FullSave0 || a == TokCacheAction::FullSave1;
+}
+inline bool tokCacheIsSkip(TokCacheAction a) {
+  return (int)a >= (int)TokCacheAction::Reuse0;
+}
+inline LF_TLS TokCacheAction DT_TOKCACHE_ACTION = TokCacheAction::None;
+inline LF_TLS float DT_TOKCACHE_ALPHA = 0.5f;
+struct TokCacheScope {
+  TokCacheAction prevAct;
+  float prevAlpha;
+  TokCacheScope(TokCacheAction act, float alpha = 0.5f)
+      : prevAct(DT_TOKCACHE_ACTION), prevAlpha(DT_TOKCACHE_ALPHA) {
+    DT_TOKCACHE_ACTION = act;
+    DT_TOKCACHE_ALPHA = alpha;
+  }
+  ~TokCacheScope() {
+    DT_TOKCACHE_ACTION = prevAct;
+    DT_TOKCACHE_ALPHA = prevAlpha;
+  }
+  TokCacheScope(const TokCacheScope&) = delete;
+  TokCacheScope& operator=(const TokCacheScope&) = delete;
+};
+inline int tokCacheMode() {
+  static const int envMode = [] {
+    const char* e = std::getenv("LF_DIFF_TOKCACHE");
+    if (!e || !e[0]) return 0;   // opt-in (default off until FoldBench-scored; recommended: LF_DIFF_TOKCACHE=2)
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(e, &end, 10);
+    if (errno != 0 || end == e || *end != '\0' || v < 0 || v > 3) {
+      fprintf(stderr, "LF_DIFF_TOKCACHE: expected 0, 1, 2 or 3, got '%s' (disabling)\n", e);
+      return 0;
+    }
+    return (int)v;
+  }();
+  return (!proc().f32 && lfmath::allowApprox()) ? envMode : 0;
+}
+inline int tokCacheStartEnv() {
+  static const int start = [] {
+    const char* e = std::getenv("LF_DIFF_TOKCACHE_START");
+    if (!e || !e[0]) return 0;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(e, &end, 10);
+    if (errno != 0 || end == e || *end != '\0' || v < 0 || v > 1000000) {
+      fprintf(stderr, "LF_DIFF_TOKCACHE_START: invalid integer '%s' (using auto)\n", e);
+      return 0;
+    }
+    return (int)v;
+  }();
+  return start;
+}
+inline float tokCacheAlpha() {
+  static const float alpha = [] {
+    const char* e = std::getenv("LF_DIFF_TOKCACHE_ALPHA");
+    if (!e || !e[0]) return 0.5f;
+    char* end = nullptr;
+    errno = 0;
+    const float v = std::strtof(e, &end);
+    if (errno != 0 || end == e || *end != '\0' || !std::isfinite(v)) {
+      fprintf(stderr, "LF_DIFF_TOKCACHE_ALPHA: invalid float '%s' (using 0.5)\n", e);
+      return 0.5f;
+    }
+    return v < 0.f ? 0.f : (v > 1.f ? 1.f : v);
+  }();
+  return alpha;
+}
+inline void ensureTokCacheBuffers(size_t elems, bool needTwo) {
+  (void)scratch<float>("tc.in", elems);
+  (void)scratch<float>("tc.d0", elems);
+  if (needTwo) (void)scratch<float>("tc.d1", elems);
+}
+template <bool EXTRAP>
+__device__ __forceinline__ float tokCacheSafeDelta(float p0, float p1, float w0, float w1) {
+  if constexpr (EXTRAP) {
+    const float d = fmaf(w0, p0, w1 * p1);
+    if (isfinite(d)) return d;
+  }
+  return isfinite(p0) ? p0 : 0.f;
+}
+// Fused cached/extrapolated tokDelta application + output LayerNorm -> f16 (768-wide dec16 fast path).
+template <bool EXTRAP>
+__global__ void __launch_bounds__(256)
+tokCacheApplyLnHalf768K(const float* __restrict__ act, const float* __restrict__ dPrev,
+                        const float* __restrict__ dPrev2, float alpha, size_t rows,
+                        const float* __restrict__ scale, const float* __restrict__ offset,
+                        half* __restrict__ out) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const size_t r = (size_t)blockIdx.x * 8 + warp;
+  if (r >= rows) return;
+  const float w0 = 1.f + alpha, w1 = -alpha;
+  float4 v[6];
+  float s = 0.f;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int c = i * 128 + lane * 4;
+    const size_t off = r * 768 + c;
+    const float4 a4 = *reinterpret_cast<const float4*>(act + off);
+    const float4 p0 = __ldg(reinterpret_cast<const float4*>(dPrev + off));
+    float4 p1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    if constexpr (EXTRAP) p1 = __ldg(reinterpret_cast<const float4*>(dPrev2 + off));
+    v[i] = make_float4(
+        a4.x + tokCacheSafeDelta<EXTRAP>(p0.x, p1.x, w0, w1),
+        a4.y + tokCacheSafeDelta<EXTRAP>(p0.y, p1.y, w0, w1),
+        a4.z + tokCacheSafeDelta<EXTRAP>(p0.z, p1.z, w0, w1),
+        a4.w + tokCacheSafeDelta<EXTRAP>(p0.w, p1.w, w0, w1));
+    s += (v[i].x + v[i].y) + (v[i].z + v[i].w);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = s * (1.f / 768.f);
+  float q = 0.f;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    v[i].x -= mean; v[i].y -= mean; v[i].z -= mean; v[i].w -= mean;
+    q += (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
+  const float inv = rsqrtf(q * (1.f / 768.f) + 1e-5f);
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int c = i * 128 + lane * 4;
+    const float4 sc = *reinterpret_cast<const float4*>(scale + c);
+    const float4 of = offset ? *reinterpret_cast<const float4*>(offset + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+    __half2 h0 = __floats2half2_rn(v[i].x * inv * sc.x + of.x, v[i].y * inv * sc.y + of.y);
+    __half2 h1 = __floats2half2_rn(v[i].z * inv * sc.z + of.z, v[i].w * inv * sc.w + of.w);
+    uint2 u; u.x = *reinterpret_cast<uint32_t*>(&h0); u.y = *reinterpret_cast<uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(out + r * 768 + c) = u;
+  }
+}
+__global__ void tokDeltaSubK(const float* __restrict__ actOut, const float* __restrict__ tokIn,
+                             float* __restrict__ deltaOut, size_t n) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if ((n & 3) == 0 && (((uintptr_t)actOut | (uintptr_t)tokIn | (uintptr_t)deltaOut) & 15) == 0) {
+    const size_t n4 = n >> 2;
+    if (t >= n4) return;
+    const float4 a = __ldg(reinterpret_cast<const float4*>(actOut) + t);
+    const float4 b = __ldg(reinterpret_cast<const float4*>(tokIn) + t);
+    reinterpret_cast<float4*>(deltaOut)[t] = make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w);
+    return;
+  }
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) deltaOut[i] = actOut[i] - tokIn[i];
+}
+template <bool EXTRAP>
+__global__ void tokCacheApplyF32K(float* __restrict__ act, const float* __restrict__ dPrev,
+                                  const float* __restrict__ dPrev2, float alpha, size_t n) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const float w0 = 1.f + alpha, w1 = -alpha;
+  const uintptr_t ptrs = (uintptr_t)act | (uintptr_t)dPrev | (EXTRAP ? (uintptr_t)dPrev2 : 0u);
+  if ((n & 3) == 0 && (ptrs & 15) == 0) {
+    const size_t n4 = n >> 2;
+    if (t >= n4) return;
+    float4 a = reinterpret_cast<const float4*>(act)[t];
+    const float4 p0 = __ldg(reinterpret_cast<const float4*>(dPrev) + t);
+    float4 p1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    if constexpr (EXTRAP) p1 = __ldg(reinterpret_cast<const float4*>(dPrev2) + t);
+    a.x += tokCacheSafeDelta<EXTRAP>(p0.x, p1.x, w0, w1);
+    a.y += tokCacheSafeDelta<EXTRAP>(p0.y, p1.y, w0, w1);
+    a.z += tokCacheSafeDelta<EXTRAP>(p0.z, p1.z, w0, w1);
+    a.w += tokCacheSafeDelta<EXTRAP>(p0.w, p1.w, w0, w1);
+    reinterpret_cast<float4*>(act)[t] = a;
+    return;
+  }
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    const float p0 = dPrev[i];
+    const float p1 = EXTRAP ? dPrev2[i] : 0.f;
+    act[i] += tokCacheSafeDelta<EXTRAP>(p0, p1, w0, w1);
+  }
+}
+
 // (opus-55-opt-h100 5e44dd0) decoder entry in f16: defer the transformer's last transition residual into
 // one pass with the output LayerNorm writing f16, then f16 token projection instead of TF32. AF3_DEC16=0: off.
 inline bool dec16On() { static const bool on = true; return on; }
-template <bool ADD, bool ACT16 = false>
+template <bool ADD, bool ACT16 = false, bool SAVE_DELTA = false>
 __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x, const half* __restrict__ y, const half* gate, int ld,
                                                      int period, size_t rows, const float* __restrict__ scale,
-                                                     const float* __restrict__ offset, half* __restrict__ out) {
+                                                     const float* __restrict__ offset, half* __restrict__ out,
+                                                     const float* __restrict__ tokIn = nullptr,
+                                                     float* __restrict__ deltaOut = nullptr) {
   if (ADD) { const unsigned long long oR = LF_DT_OFF[1]; if (oR) gate += oR; }
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   size_t r, pr;
@@ -5912,6 +6102,10 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
     if (ADD) {
       const float4 yv = load4(y + r * 768 + c), gv = load4(gate + pr * ld + c);
       v[i].x += yv.x * sigmH(gv.x); v[i].y += yv.y * sigmH(gv.y); v[i].z += yv.z * sigmH(gv.z); v[i].w += yv.w * sigmH(gv.w);
+    }
+    if constexpr (SAVE_DELTA) {
+      const float4 tin = __ldg(reinterpret_cast<const float4*>(tokIn + r * 768 + c));
+      *reinterpret_cast<float4*>(deltaOut + r * 768 + c) = make_float4(v[i].x - tin.x, v[i].y - tin.y, v[i].z - tin.z, v[i].w - tin.w);
     }
     s += (v[i].x + v[i].y) + (v[i].z + v[i].w);
   }
@@ -5986,17 +6180,25 @@ inline DtParts tokenTransformer(float* act, const float* cond, const float* mask
   if (sideOk) CK(cudaStreamWaitEvent(STREAM, x.ev[3], 0));
   return p;
 }
-// the output norm, with each part's deferred residual
-inline void decoderNorm(const DtParts& p, const float* act, half* actH, int n, size_t rows) {
+// the output norm, with each part's deferred residual (and optional fused tokDelta save)
+inline void decoderNorm(const DtParts& p, const float* act, half* actH, int n, size_t rows,
+                        const float* tokIn = nullptr, float* deltaOut = nullptr) {
   const float* sc = W("diffusion.outputNormScale"); const float* of = Wopt("diffusion.outputNormOffset");
   for (int k = 0; k < 2; ++k) {
     const size_t r0 = k ? (size_t)p.cut * n : 0, r = k ? rows - r0 : std::min(rows, (size_t)p.cut * n);
     if (!r) continue;
     const DtLastRes& lr = p.r[k]; const float* a = act + r0 * 768; half* o = actH + r0 * 768;
     const dim3 grid((unsigned)((r + lr.period - 1) / std::max(lr.period, 1)), (unsigned)((lr.period + 7) / 8));
-    if (lr.pending && lr.actBf) addLnHalf768K<true, true><<<grid, 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.actBf), lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
-    else if (lr.pending) addLnHalf768K<true, false><<<grid, 256, 0, STREAM>>>(a, lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
-    else addLnHalf768K<false><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(a, nullptr, nullptr, 0, 1, r, sc, of, o);
+    if (deltaOut) {
+      const float* ti = tokIn + r0 * 768; float* dOut = deltaOut + r0 * 768;
+      if (lr.pending && lr.actBf) addLnHalf768K<true, true, true><<<grid, 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.actBf), lr.y, lr.g, lr.ld, lr.period, r, sc, of, o, ti, dOut);
+      else if (lr.pending) addLnHalf768K<true, false, true><<<grid, 256, 0, STREAM>>>(a, lr.y, lr.g, lr.ld, lr.period, r, sc, of, o, ti, dOut);
+      else addLnHalf768K<false, false, true><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(a, nullptr, nullptr, 0, 1, r, sc, of, o, ti, dOut);
+    } else {
+      if (lr.pending && lr.actBf) addLnHalf768K<true, true><<<grid, 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.actBf), lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
+      else if (lr.pending) addLnHalf768K<true, false><<<grid, 256, 0, STREAM>>>(a, lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
+      else addLnHalf768K<false><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(a, nullptr, nullptr, 0, 1, r, sc, of, o);
+    }
   }
 }
 
@@ -6420,6 +6622,12 @@ struct DiffusionFold {
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
   int dcCalls = 0; bool dcRoomChecked = false, dcRoomOk = false;
 #endif
+  cudaGraphExec_t tcGraphs[7] = {};
+  void destroyTcGraphs() noexcept {
+    for (auto& g : tcGraphs) {
+      if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+    }
+  }
   const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -6698,30 +6906,31 @@ inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
 __global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t wordsH, size_t words8, int levels, int S,
                              const uint64_t* __restrict__ cn, uint64_t* __restrict__ cnWin,
                              const uint64_t* __restrict__ condT, uint64_t* __restrict__ condTWin,
-                             const uint64_t* __restrict__ cond8, uint64_t* __restrict__ cond8Win) {
+                             const uint64_t* __restrict__ cond8, uint64_t* __restrict__ cond8Win,
+                             int stepStride = 1) {
   const int s = dStepIdx ? dStepIdx[0] : sHost;
   const size_t w = (size_t)blockIdx.x * blockDim.x + threadIdx.x;      // (an 8-byte word of the window)
   if (w < wordsH * levels) {
-    size_t level = (size_t)s + w / wordsH; if (level > (size_t)S - 1) level = (size_t)S - 1;     // (past the schedule: its last level, unread)
+    size_t level = (size_t)s + (w / wordsH) * (size_t)stepStride; if (level > (size_t)S - 1) level = (size_t)S - 1;     // (past the schedule: its last level, unread)
     const size_t src = level * wordsH + w % wordsH;
     cnWin[w] = cn[src];
     if (condT) condTWin[w] = condT[src];
   }
   if (cond8 && w < words8 * levels) {
-    size_t level = (size_t)s + w / words8; if (level > (size_t)S - 1) level = (size_t)S - 1;
+    size_t level = (size_t)s + (w / words8) * (size_t)stepStride; if (level > (size_t)S - 1) level = (size_t)S - 1;
     cond8Win[w] = cond8[level * words8 + w % words8];
   }
 }
 #ifndef LF_PREG_WIN12_SM80
 #define LF_PREG_WIN12_SM80 1
 #endif
-inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, bool planOnly = false) {
+inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, bool planOnly = false, int stepStride = 1) {
   if (levels > f.preWin) { fprintf(stderr, "conditioning window of %d levels asked for %d\n", f.preWin, levels); lfExit(1); }
   const size_t perLevel = (size_t)f.n * f.preCc, wordsH = perLevel >> 2, words8 = perLevel >> 3;
   // On SM80 the host knows the window start. The compact tables already
   // contain consecutive Cc-wide rows. Keep staging for device indexing,
   // clamped final windows and byte inputs.
-  const bool direct = LF_PREG_WIN12_SM80 && ccOf() == 80 && !dStepIdx && !f.preCond8 &&
+  const bool direct = LF_PREG_WIN12_SM80 && ccOf() == 80 && !dStepIdx && !f.preCond8 && stepStride == 1 &&
                       f.preCc == 384 && s >= 0 && s <= f.preS - levels;
   const half* cn = direct ? f.preCn + (size_t)s * perLevel : f.preCnWin;
   const half* raw = direct ? f.preCondT + (size_t)s * perLevel : f.preCondTWin;
@@ -6729,7 +6938,7 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
   preGWinCopyK<<<blocks(wordsH * levels), 256, 0, STREAM>>>(dStepIdx, s, wordsH, words8, levels, f.preS,
       reinterpret_cast<const uint64_t*>(f.preCn), reinterpret_cast<uint64_t*>(f.preCnWin),
       reinterpret_cast<const uint64_t*>(f.preCondT), reinterpret_cast<uint64_t*>(f.preCondTWin),
-      reinterpret_cast<const uint64_t*>(f.preCond8), reinterpret_cast<uint64_t*>(f.preCond8Win));
+      reinterpret_cast<const uint64_t*>(f.preCond8), reinterpret_cast<uint64_t*>(f.preCond8Win), stepStride);
   // (a product stays under 2^30 elements, as the whole table's chunks do: whole levels a call)
   const size_t rows = (size_t)levels * f.n, n = (size_t)f.n, Cc = (size_t)f.preCc;
   const size_t perN = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdn / n * n), perR = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdr / n * n);
@@ -7002,8 +7211,16 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           static LF_TLS std::set<std::tuple<int, int, int, int, bool, bool, bool>> ranEager;      // (rows, the two widths, K, e4m3, f16N, f16R)
           const bool f16n = f.preNorm16Safe && preGF16Active();
           const bool f16r = !f.preCond8 && f.preRaw16Safe && preGF16Active();
-          for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win })
+          const int wantLv = std::max(1, std::min(f.preWinWant, win));
+          int warmLvs[4] = { 1, wantLv, win, (tokCacheMode() > 0 && win >= 2) ? 2 : 0 };
+          for (int i = 0; i < 4; ++i) {
+            const int lv = warmLvs[i];
+            if (lv <= 0) continue;
+            bool dup = false;
+            for (int j = 0; j < i; ++j) if (warmLvs[j] == lv) { dup = true; break; }
+            if (dup) continue;
             preGFill(f, nullptr, 1, lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second);
+          }
         } else {
           releaseScratchStream({ "pre.cn", "pre.condT", "pre.rawMax", "pre.cond8", "pre.ltws" });
         }
@@ -7124,8 +7341,12 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // Form 2 needs the side stream only for noResidual blocks or the SM120 sample split.
   const bool wantSide = (forkOn & 1) || ((forkOn & 2) && (ccOf() == 120 || M.flag("diffusion.transformer.noResidual")));
   const bool sideOk = sideForCapture(wantSide && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
-  const bool fork = (forkOn & 1) && sideOk;
-  DT_FORK = (forkOn & 2) && sideOk;
+  TokCacheAction tcAct = DT_TOKCACHE_ACTION;
+  if (tok || sh::DLO >= 0 || needTap) tcAct = TokCacheAction::None;
+  const bool tcSkip = tokCacheIsSkip(tcAct);
+  const bool tcSave = tokCacheIsSave(tcAct);
+  const bool fork = (forkOn & 1) && sideOk && !tcSkip;
+  DT_FORK = (forkOn & 2) && sideOk && !tcSkip;
   if (fork) {
     CK(cudaEventRecord(sideStream().ev[0], STREAM));
     Side side(sideStream().ev[0], sideStream().ev[1]);
@@ -7145,18 +7366,60 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   }
   dtap("transformer.act", act, rp);
   const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
-  const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
-                                          f.preAsked);
-  DT_PHASE = 0; DT_FORK = false;
-  stage("d.transformer");
-  dtap("transformer.out", act, rows * perToken);
   float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;
   half* actH = nullptr;
-  if (dec16) {
-    actH = scratch<half>("dn.actH", rows * perToken);
-    decoderNorm(parts, act, actH, n, rows);
-  } else
-    layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
+  if (tcSkip) {
+    const float* dPrev = (tcAct == TokCacheAction::Reuse1 || tcAct == TokCacheAction::Extrap10)
+        ? scratch<float>("tc.d1", rp) : scratch<float>("tc.d0", rp);
+    const bool extrap = (tcAct == TokCacheAction::Extrap01 || tcAct == TokCacheAction::Extrap10);
+    const float* dPrev2 = extrap
+        ? ((tcAct == TokCacheAction::Extrap01) ? scratch<float>("tc.d1", rp) : scratch<float>("tc.d0", rp))
+        : nullptr;
+    const float alpha = DT_TOKCACHE_ALPHA;
+    DT_PHASE = 0; DT_FORK = false;
+    stage("d.transformer");
+    if (dec16) {
+      actH = scratch<half>("dn.actH", rows * perToken);
+      const float* sc = W("diffusion.outputNormScale");
+      const float* of = Wopt("diffusion.outputNormOffset");
+      if (extrap)
+        tokCacheApplyLnHalf768K<true><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, dPrev, dPrev2, alpha, rows, sc, of, actH);
+      else
+        tokCacheApplyLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, dPrev, nullptr, 0.f, rows, sc, of, actH);
+    } else {
+      const bool vec4 = (rp & 3) == 0 && ((((uintptr_t)act | (uintptr_t)dPrev | (extrap ? (uintptr_t)dPrev2 : 0u)) & 15) == 0);
+      const size_t nWork = vec4 ? (rp >> 2) : rp;
+      if (extrap)
+        tokCacheApplyF32K<true><<<blocks(nWork), 256, 0, STREAM>>>(act, dPrev, dPrev2, alpha, rp);
+      else
+        tokCacheApplyF32K<false><<<blocks(nWork), 256, 0, STREAM>>>(act, dPrev, nullptr, 0.f, rp);
+      layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
+    }
+  } else {
+    float* tcIn = nullptr;
+    float* dstDelta = nullptr;
+    if (tcSave) {
+      tcIn = scratch<float>("tc.in", rp);
+      dstDelta = (tcAct == TokCacheAction::FullSave0) ? scratch<float>("tc.d0", rp) : scratch<float>("tc.d1", rp);
+      CK(cudaMemcpyAsync(tcIn, act, rp * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+    }
+    const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
+                                            f.preAsked);
+    DT_PHASE = 0; DT_FORK = false;
+    stage("d.transformer");
+    dtap("transformer.out", act, rows * perToken);
+    if (dec16) {
+      actH = scratch<half>("dn.actH", rows * perToken);
+      decoderNorm(parts, act, actH, n, rows, tcIn, dstDelta);
+    } else {
+      if (tcSave) {
+        const bool vec4 = (rp & 3) == 0 && ((((uintptr_t)act | (uintptr_t)tcIn | (uintptr_t)dstDelta) & 15) == 0);
+        const size_t nWork = vec4 ? (rp >> 2) : rp;
+        tokDeltaSubK<<<blocks(nWork), 256, 0, STREAM>>>(act, tcIn, dstDelta, rp);
+      }
+      layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
+    }
+  }
   if (tok) {
     const int halo = ar.reach * (int)f.dec.blocks.size(), subsets = atomShape().subsets;
     ATOM_S0 = std::max(0, ar.s0 - halo); ATOM_S1 = std::min(subsets, ar.s1 + halo);
@@ -7197,21 +7460,25 @@ __global__ void stepPreCopyK(float* __restrict__ dstNoise, const float* __restri
 // without waiting on the host.
 inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float noiseLevel,
                           const float* deviceLevel = nullptr) {
+  const TokCacheAction tcAct = DT_TOKCACHE_ACTION;
+  const bool tcSkip = tokCacheIsSkip(tcAct);
   if (!f.preWanted.empty() && f.calls >= 1) { std::vector<float> l; l.swap(f.preWanted); precomputeNow(f, l); }
   if (f.usePre) {           // this step's precomputed conditioning, into the buffers the step reads
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
     // (a window: this step's level and, where the host drives the steps, the ones after it, made when the window lacks it)
-    if (f.preWin && f.preG && (f.preWinWant || f.preWinAt < 0 || (int)s < f.preWinAt || (int)s >= f.preWinAt + f.preWinLv)) {
+    if (!tcSkip && f.preWin && f.preG && (f.preWinWant || f.preWinAt < 0 || (int)s < f.preWinAt || (int)s >= f.preWinAt + f.preWinLv)) {
       f.preWinAt = (int)s; f.preWinLv = f.preWinWant ? 1 : std::min(f.preWin, f.preS - (int)s);
       preGFill(f, nullptr, (int)s, f.preWinLv);
     }
-    const size_t gSlot = f.preWin ? s - f.preWinAt : s;
+    const size_t gSlot = tcSkip ? 0 : (f.preWin ? s - f.preWinAt : s);
     int Cs = (int)M.meta("diffusion.conditioning.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
     size_t nSingle = n * Cs, nSnProj = n * perToken;
     float* dcSingle = scratch<float>("dc.single", nSingle);
     float* dnSnProj = scratch<float>("dn.snProj", nSnProj);
+    const unsigned long long offN = (!tcSkip && f.preG) ? (unsigned long long)gSlot * n * f.preLdn : 0ull;
+    const unsigned long long offR = (!tcSkip && f.preG) ? (unsigned long long)gSlot * n * f.preLdr : 0ull;
     if (deviceLevel && ((nSingle | nSnProj) & 3) == 0) {
       if (!noiseParams) setNoise(noiseLevel);
       size_t nS4 = nSingle >> 2, nP4 = nSnProj >> 2, mx4 = std::max(nS4, nP4);
@@ -7219,9 +7486,9 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
         noiseParams, deviceLevel,
         reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(f.preSingle + s * nSingle), nS4,
         reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(f.preSnProj + s * nSnProj), nP4,
-        f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull, f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull);
+        offN, offR);
     } else {
-      { const unsigned long long o[2] = { f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull, f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull };
+      { const unsigned long long o[2] = { offN, offR };
         CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, o, sizeof o, 0, cudaMemcpyHostToDevice, STREAM)); }
       if (deviceLevel) {
         if (!noiseParams) setNoise(noiseLevel);
@@ -7240,6 +7507,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
+  const bool shapeChanged = positionsNoisy != f.graphInput || NS != f.graphNs;
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
   bool dcNeedRef = false;
   if (lfmath::allowApprox() && diffcluster80::eligible(ccOf(), f.n, 16, 48)) {
@@ -7257,28 +7525,40 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   } else {
     DC_STEP_CALL = -1; DC_FORCE_REFRESH = false; DC_ROOM_OK = false;
   }
-  if (!GRAPHS || STAGES || f.calls++ == 0 || dcNeedRef || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
-    f.eagerInput = positionsNoisy; f.eagerNs = NS;
-    return denoiseCore(f, positionsNoisy, noiseLevel);
-  }
+  const bool forceEager = dcNeedRef;
 #else
-  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+  const bool forceEager = false;
+#endif
+  if (!GRAPHS || STAGES || f.calls++ == 0 || forceEager || (newShape && (!f.graph || shapeChanged))) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS;
+    if (tcAct != TokCacheAction::None) {
+      const size_t rp = (size_t)f.n * NS * (size_t)M.meta("diffusion.perTokenChannels");
+      ensureTokCacheBuffers(rp, tcAct == TokCacheAction::FullSave1 || tcAct == TokCacheAction::Reuse1 ||
+                                tcAct == TokCacheAction::Extrap01 || tcAct == TokCacheAction::Extrap10);
+    }
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
-#endif
-  if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
+  if (shapeChanged) {     // (a batch of another size: its own graphs)
     if (f.graph) { CK(cudaGraphExecDestroy(f.graph)); f.graph = nullptr; }
+    f.destroyTcGraphs();
+    f.graphInput = positionsNoisy; f.graphNs = NS;
+  }
+  cudaGraphExec_t& slot = (tcAct == TokCacheAction::None) ? f.graph : f.tcGraphs[(int)tcAct];
+  if (!slot) {
+    if (tcAct != TokCacheAction::None) {
+      const size_t rp = (size_t)f.n * NS * (size_t)M.meta("diffusion.perTokenChannels");
+      ensureTokCacheBuffers(rp, tcAct == TokCacheAction::FullSave1 || tcAct == TokCacheAction::Reuse1 ||
+                                tcAct == TokCacheAction::Extrap01 || tcAct == TokCacheAction::Extrap10);
+    }
     cudaGraph_t g;
     pdlClearPack();
     CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
     denoiseCore(f, positionsNoisy, noiseLevel);
     CK(cudaStreamEndCapture(STREAM, &g));
-    CK(cudaGraphInstantiate(&f.graph, g, 0));
+    CK(cudaGraphInstantiate(&slot, g, 0));
     CK(cudaGraphDestroy(g));
-    f.graphInput = positionsNoisy; f.graphNs = NS;
   }
-  CK(cudaGraphLaunch(f.graph, STREAM));
+  CK(cudaGraphLaunch(slot, STREAM));
   return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
 }
 inline float* denoise(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
