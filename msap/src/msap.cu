@@ -546,52 +546,8 @@ inline void lmHead(const float* mq, int L, float* logits) {
 }
 
 // ---------------------------------------------------------------- the subsample
-// the reference's greedy_select on the device: from the query, repeatedly the row with the largest mean Hamming
-// distance (every column, a gap a token like any other) to the rows chosen so far - summed here as integers, so a
-// tie is a tie (the first row wins, numpy's argmax) - over rows [n][L] of tokens
-__global__ void hammingAddK(const unsigned char* tok, int n, int L, const int* last, int* sum, const char* chosen) {
-  int k = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
-  if (k >= n || chosen[k]) return;
-  const unsigned char *a = tok + (size_t)k * L, *b = tok + (size_t)*last * L;
-  int d = 0;
-  for (int i = lane; i < L; i += 32) d += a[i] != b[i];
-  for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(~0u, d, o);
-  if (lane == 0) sum[k] += d;
-}
-__global__ void argmaxPickK(const int* sum, int n, char* chosen, int* last, int* picks, int step) {
-  __shared__ int bv[1024], bi[1024];
-  int v = -1, at = n;
-  for (int k = threadIdx.x; k < n; k += blockDim.x) if (!chosen[k] && sum[k] > v) { v = sum[k]; at = k; }
-  bv[threadIdx.x] = v; bi[threadIdx.x] = at; __syncthreads();
-  for (int o = blockDim.x / 2; o; o >>= 1) {
-    if ((int)threadIdx.x < o) {
-      int ov = bv[threadIdx.x + o], oi = bi[threadIdx.x + o];
-      if (ov > bv[threadIdx.x] || (ov == bv[threadIdx.x] && oi < bi[threadIdx.x])) { bv[threadIdx.x] = ov; bi[threadIdx.x] = oi; }
-    }
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) { chosen[bi[0]] = 1; *last = bi[0]; picks[step] = bi[0]; }
-}
-inline std::vector<int> greedyRows(const std::vector<std::string>& rows, const std::vector<int>& from, int depth) {
-  const int n = (int)from.size(), L = (int)rows[0].size();
-  if (n <= depth) return from;
-  std::vector<unsigned char> h((size_t)n * L);
-  for (int k = 0; k < n; ++k) for (int i = 0; i < L; ++i) h[(size_t)k * L + i] = (unsigned char)msapToken(rows[from[k]][i]);
-  unsigned char* tok = upload(h.data(), h.size());
-  int* sum = dallocT<int>(n); char* chosen = dallocT<char>(n); int* last = dallocT<int>(1); int* picks = dallocT<int>(depth);
-  CK(cudaMemsetAsync(sum, 0, n * 4, STREAM)); CK(cudaMemsetAsync(chosen, 0, n, STREAM)); CK(cudaMemsetAsync(last, 0, 4, STREAM));
-  CK(cudaMemsetAsync(chosen, 1, 1, STREAM)); CK(cudaMemsetAsync(picks, 0, 4, STREAM));
-  for (int step = 1; step < depth; ++step) {
-    hammingAddK<<<(n + 7) / 8, 256, 0, STREAM>>>(tok, n, L, last, sum, chosen);
-    argmaxPickK<<<1, 1024, 0, STREAM>>>(sum, n, chosen, last, picks, step);
-  }
-  std::vector<int> p(depth);
-  CK(cudaMemcpyAsync(p.data(), picks, depth * 4, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
-  for (void* x : { (void*)tok, (void*)sum, (void*)chosen, (void*)last, (void*)picks }) CK(cudaFree(x));
-  std::sort(p.begin(), p.end());
-  std::vector<int> out; for (int k : p) out.push_back(from[k]);
-  return out;
-}
+// greedyRows now runs on the host in select.cuh (exact Minoux lazy lower-bound evaluation, bit-identical to the
+// original device mean-Hamming loop).
 
 // ---------------------------------------------------------------- the MSA's transition under --fast
 // LN -> the up-projection and SwiGLU in one kernel (swiglu.cuh: the [rows][2I] widening never reaches memory) -> the
